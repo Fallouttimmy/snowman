@@ -39,7 +39,7 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.3";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.4";
 
 // 0 = OFF: at boot the sketch still checks your repo (update animation, ~5 s) but never installs by itself.
 //          (If an update is found you can hold BOOT on the "Update available" screen to install it.)
@@ -1081,7 +1081,7 @@ static String rawBase() {
   if (u.endsWith(".git")) u.remove(u.length() - 4);
   int p = u.indexOf("github.com/");
   if (p < 0) return "";
-  return "https://raw.githubusercontent.com/" + u.substring(p + 11) + "/HEAD/";
+  return "https://raw.githubusercontent.com/" + u.substring(p + 11) + "/main/";
 }
 
 static bool requestOtaCheck() {
@@ -1098,18 +1098,35 @@ static bool requestOtaCheck() {
 }
 
 static bool fetchRemoteVersion(char* out, size_t n) {
-  String base = rawBase(); if (!base.length()) return false;
+  String base = rawBase();
+  if (!base.length()) {
+    Serial.println("[ota] Invalid repository URL");
+    return false;
+  }
   String url = base + "version.txt?t=" + String(millis());
+  Serial.printf("[ota] Checking version at %s, Wi-Fi=%d, IP=%s\n",
+                url.c_str(), (int)WiFi.status(), WiFi.localIP().toString().c_str());
   WiFiClientSecure client; client.setInsecure();
   HTTPClient http;
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
   http.setTimeout(10000);
-  if (!http.begin(client, url)) return false;
+  if (!http.begin(client, url)) {
+    Serial.println("[ota] Version request HTTP begin failed");
+    return false;
+  }
   int code = http.GET();
   bool ok = false;
   if (code == 200) {
     String v = http.getString(); v.trim();
-    if (v.length() > 0 && v.length() < 24 && v.indexOf('<') < 0 && v.indexOf('\n') < 0) { strncpy(out, v.c_str(), n - 1); out[n - 1] = 0; ok = true; }
+    if (v.length() > 0 && v.length() < 24 && v.indexOf('<') < 0 && v.indexOf('\n') < 0) {
+      strncpy(out, v.c_str(), n - 1); out[n - 1] = 0; ok = true;
+      Serial.printf("[ota] Remote firmware version: %s\n", out);
+    } else {
+      Serial.printf("[ota] Invalid version response: length=%u\n", (unsigned)v.length());
+    }
+  } else {
+    Serial.printf("[ota] Version request failed: HTTP code=%d (%s)\n",
+                  code, http.errorToString(code).c_str());
   }
   http.end();
   return ok;
@@ -1123,7 +1140,11 @@ static void otaTask(void*) {
     otaStatus = OTA_CHECKING;
     uint32_t t0 = millis();
     bool placeholder = GITHUB_REPO_URL.indexOf("YOUR_USERNAME") >= 0;
-    if (placeholder || !savedSsid.length()) { bootResult = 3; otaStatus = OTA_OFFLINE; }
+    if (placeholder || !savedSsid.length()) {
+      Serial.printf("[ota] Boot check skipped: placeholder=%d, saved SSID=%u\n",
+                    placeholder ? 1 : 0, (unsigned)savedSsid.length());
+      bootResult = 3; otaStatus = OTA_OFFLINE;
+    }
     else {
       while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) vTaskDelay(pdMS_TO_TICKS(100));
       char v[28];
@@ -1133,7 +1154,12 @@ static void otaTask(void*) {
           otaStatus = OTA_AVAILABLE;
           bootResult = 2;
         } else { otaStatus = OTA_CURRENT; bootResult = 1; }
-      } else { otaStatus = WiFi.status() == WL_CONNECTED ? OTA_FAILED : OTA_OFFLINE; bootResult = 3; }
+      } else {
+        Serial.printf("[ota] Boot check failed: Wi-Fi status=%d after %u ms\n",
+                      (int)WiFi.status(), (unsigned)(millis() - t0));
+        otaStatus = WiFi.status() == WL_CONNECTED ? OTA_FAILED : OTA_OFFLINE;
+        bootResult = 3;
+      }
     }
   }
   // ---- periodic and requested checks
@@ -1191,11 +1217,18 @@ static bool runUpdate() {
   http.setTimeout(15000);
   bool ok = false;
   drawOtaScreen(0.0f, "Updating", "0%", 5, "do not power off", C565(110, 235, 255));
-  if (http.begin(client, url)) {
+  Serial.printf("[ota] Downloading firmware from %s\n", url.c_str());
+  if (!http.begin(client, url)) {
+    Serial.println("[ota] HTTP begin failed");
+  } else {
     int code = http.GET();
     if (code == 200) {
       int len = http.getSize();
-      if (Update.begin(len > 0 ? (size_t)len : UPDATE_SIZE_UNKNOWN)) {
+      Serial.printf("[ota] HTTP 200, image size=%d, free heap=%u\n", len, ESP.getFreeHeap());
+      if (!Update.begin(len > 0 ? (size_t)len : UPDATE_SIZE_UNKNOWN)) {
+        Serial.printf("[ota] Update.begin failed: error=%u (%s), free heap=%u\n",
+                      Update.getError(), Update.errorString(), ESP.getFreeHeap());
+      } else {
         WiFiClient* s = http.getStreamPtr();
         uint8_t buf[1024];
         size_t total = 0; uint32_t lastDraw = 0, lastData = millis(); bool bad = false;
@@ -1204,11 +1237,22 @@ static bool runUpdate() {
           if (av) {
             int rd = s->readBytes(buf, av > sizeof(buf) ? sizeof(buf) : av);
             if (rd <= 0) continue;
-            if (Update.write(buf, rd) != (size_t)rd) { bad = true; break; }
+            size_t written = Update.write(buf, (size_t)rd);
+            if (written != (size_t)rd) {
+              Serial.printf("[ota] Flash write failed at %u/%d bytes: wrote %u/%d, error=%u (%s)\n",
+                            (unsigned)total, len, (unsigned)written, rd,
+                            Update.getError(), Update.errorString());
+              bad = true;
+              break;
+            }
             total += rd; lastData = millis();
           } else {
             if (!http.connected()) break;
-            if (millis() - lastData > 15000) { bad = true; break; }
+            if (millis() - lastData > 15000) {
+              Serial.printf("[ota] Download timed out at %u/%d bytes\n", (unsigned)total, len);
+              bad = true;
+              break;
+            }
             delay(1);
           }
           if (millis() - lastDraw > 70) {
@@ -1218,9 +1262,22 @@ static bool runUpdate() {
             drawOtaScreen(frac, "Updating", pc, 5, "do not power off", C565(110, 235, 255));
           }
         }
-        if (!bad && (len < 0 || total == (size_t)len) && Update.end(true)) ok = true;
-        else Update.abort();
+        if (!bad && (len < 0 || total == (size_t)len)) {
+          if (Update.end(true)) {
+            ok = true;
+            Serial.printf("[ota] Firmware verified and written: %u bytes\n", (unsigned)total);
+          } else {
+            Serial.printf("[ota] Update.end failed after %u/%d bytes: error=%u (%s)\n",
+                          (unsigned)total, len, Update.getError(), Update.errorString());
+          }
+        } else if (!bad) {
+          Serial.printf("[ota] Download ended early: received %u/%d bytes\n", (unsigned)total, len);
+        }
+        if (!ok) Update.abort();
       }
+    } else {
+      Serial.printf("[ota] Firmware request failed: HTTP code=%d (%s)\n",
+                    code, http.errorToString(code).c_str());
     }
   }
   http.end();
