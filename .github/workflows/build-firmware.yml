@@ -1,0 +1,61 @@
+name: Build OTA firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - snowman_face.ino
+      - version.txt
+      - .github/workflows/build-firmware.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install Arduino CLI
+        run: |
+          curl --retry 5 --retry-all-errors -fsSL \
+            https://github.com/arduino/arduino-cli/releases/download/v1.6.0/arduino-cli_1.6.0_Linux_64bit.tar.gz \
+            -o /tmp/arduino-cli.tar.gz
+          tar -xzf /tmp/arduino-cli.tar.gz -C /tmp arduino-cli
+          sudo install /tmp/arduino-cli /usr/local/bin/arduino-cli
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core install esp32:esp32@3.3.13 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli lib update-index
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit GC9A01A"
+
+      - name: Check firmware version
+        run: |
+          source_version="$(sed -nE 's/^const char\* CURRENT_FIRMWARE_VERSION = "([^"]+)";$/\1/p' snowman_face.ino)"
+          manifest_version="$(tr -d '\r\n' < version.txt)"
+          test -n "$source_version"
+          test "$source_version" = "$manifest_version"
+
+      - name: Compile OTA binary
+        run: |
+          mkdir -p build/snowman_face build/output
+          cp snowman_face.ino build/snowman_face/snowman_face.ino
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c3:PartitionScheme=min_spiffs \
+            --output-dir build/output \
+            build/snowman_face
+          cp build/output/snowman_face.ino.bin firmware.bin
+
+      - name: Publish OTA binary
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add firmware.bin
+          if ! git diff --cached --quiet; then
+            git commit -m "Build OTA firmware v$(cat version.txt)"
+            git push
+          fi

@@ -39,7 +39,7 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.0";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.1";
 
 // 0 = OFF: at boot the sketch still checks your repo (update animation, ~5 s) but never installs by itself.
 //          (If an update is found you can hold BOOT on the "Update available" screen to install it.)
