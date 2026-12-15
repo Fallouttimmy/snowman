@@ -39,7 +39,7 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.1";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.2";
 
 // 0 = OFF: at boot the sketch still checks your repo (update animation, ~5 s) but never installs by itself.
 //          (If an update is found you can hold BOOT on the "Update available" screen to install it.)
@@ -696,6 +696,7 @@ static void buildMenu(int level, int cat) {
   if (level == 0) {
     for (int i = 0; i < 6; i++) addItem(CATS[i].name, K_OPT);
     addItem("Wi-Fi :1236", K_OPT);
+    addItem("Version", K_INFO);
     addItem("Exit", K_EXIT);
     menuTarget = lastMain;
   } else if (cat < 6) {
@@ -703,7 +704,7 @@ static void buildMenu(int level, int cat) {
     addItem("Exit", K_EXIT);
     menuCheck = *CATS[cat].val;
     menuTarget = menuCheck;
-  } else {
+  } else if (cat == 6) {
     addItem("AP: snowman setup", K_INFO);
     addItem("192.168.4.1:1236", K_INFO);
     addItem("snowman.local:1236", K_INFO);
@@ -712,6 +713,11 @@ static void buildMenu(int level, int cat) {
       snprintf(buf, sizeof buf, "%s:1236", WiFi.localIP().toString().c_str()); addItem(buf, K_INFO);
     } else addItem(savedSsid.length() ? "Home: connecting..." : "Home: not set", K_INFO);
     if (savedSsid.length()) addItem("Forget Wi-Fi", K_FORGET);
+    addItem("Exit", K_EXIT);
+    menuTarget = 0;
+  } else {
+    snprintf(buf, sizeof buf, "Firmware v%s", CURRENT_FIRMWARE_VERSION);
+    addItem(buf, K_INFO);
     addItem("Exit", K_EXIT);
     menuTarget = 0;
   }
@@ -751,6 +757,7 @@ static void menuSelect() {
   if (menuLevel == 0) {
     if (idx < 6)       { lastMain = idx; buildMenu(1, idx); cardDir = 1; }
     else if (idx == 6) { lastMain = idx; buildMenu(1, 6);   cardDir = 1; }
+    else if (idx == 7) { lastMain = idx; buildMenu(1, 7);   cardDir = 1; }
     else leaveMenu();
   } else {
     if (k == K_EXIT)        { buildMenu(0, 0); cardDir = -1; }
@@ -777,7 +784,7 @@ static void renderMenu(uint32_t now, float dt) {
 
   int nearest = imod((int)floorf(menuPos + 0.5f), menuCount);
   canvas.setFont(&FreeSans9pt7b);
-  const char* title = menuLevel == 0 ? "Settings" : (menuCat < 6 ? CATS[menuCat].name : "Wi-Fi :1236");
+  const char* title = menuLevel == 0 ? "Settings" : (menuCat < 6 ? CATS[menuCat].name : (menuCat == 6 ? "Wi-Fi :1236" : "Version"));
   textCenter(title, 120 + (int)(xo * 0.4f), 30, C565((int)(110 * e), (int)(205 * e), (int)(225 * e)));
 
   for (int i = 0; i < menuCount; i++) {
