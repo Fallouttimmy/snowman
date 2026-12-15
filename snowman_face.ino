@@ -38,7 +38,7 @@
 #include <math.h>
 
 // ============================== USER CONFIG ================================
-String GITHUB_REPO_URL = "https://github.com/YOUR_USERNAME/YOUR_REPO_NAME";
+String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
 const char* CURRENT_FIRMWARE_VERSION = "1.0.0";
 
 // 0 = OFF: at boot the sketch still checks your repo (update animation, ~5 s) but never installs by itself.
