@@ -39,7 +39,7 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.2";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.3";
 
 // 0 = OFF: at boot the sketch still checks your repo (update animation, ~5 s) but never installs by itself.
 //          (If an update is found you can hold BOOT on the "Update available" screen to install it.)
@@ -678,13 +678,22 @@ static float holdProgress(uint32_t now) {
 }
 
 // =============================== MENU =======================================
-enum { K_OPT = 0, K_INFO = 1, K_FORGET = 2, K_EXIT = 3 };
+enum { K_OPT = 0, K_INFO = 1, K_FORGET = 2, K_EXIT = 3, K_CHECK = 4 };
 static char menuLabel[10][26];
 static uint8_t menuKind[10];
 static int menuCount = 0, menuLevel = 0, menuCat = 0, menuCheck = -1, lastMain = 0;
 static int menuTarget = 0;
 static float menuPos = 0, menuVel = 0;
 static float cardT = 1.0f; static int cardDir = 0;
+
+enum OtaStatus : uint8_t { OTA_IDLE, OTA_CHECKING, OTA_CURRENT, OTA_AVAILABLE, OTA_OFFLINE, OTA_FAILED, OTA_INSTALLING };
+static volatile OtaStatus otaStatus = OTA_IDLE;
+static volatile bool otaCheckRequested = false;
+static char otaVer[28] = {0};
+
+static bool requestOtaCheck();
+static const char* otaStatusLabel();
+static const char* otaStatusKey();
 
 static void addItem(const char* s, uint8_t kind) {
   if (menuCount >= 10) return;
@@ -717,6 +726,9 @@ static void buildMenu(int level, int cat) {
     menuTarget = 0;
   } else {
     snprintf(buf, sizeof buf, "Firmware v%s", CURRENT_FIRMWARE_VERSION);
+    addItem(buf, K_INFO);
+    addItem("Check for update", K_CHECK);
+    snprintf(buf, sizeof buf, "Status: %s", otaStatusLabel());
     addItem(buf, K_INFO);
     addItem("Exit", K_EXIT);
     menuTarget = 0;
@@ -763,11 +775,15 @@ static void menuSelect() {
     if (k == K_EXIT)        { buildMenu(0, 0); cardDir = -1; }
     else if (k == K_FORGET) { forgetWifi(); buildMenu(1, 6); cardDir = 1; }
     else if (k == K_OPT && menuCat < 6) { applySetting(menuCat, idx); buildMenu(0, 0); cardDir = -1; }
+    else if (k == K_CHECK) { requestOtaCheck(); menuTarget = 2; menuVel += 2.5f; }
     else menuVel += 2.5f;                                           // info rows: small nudge
   }
 }
 
 static void renderMenu(uint32_t now, float dt) {
+  if (menuLevel && menuCat == 7 && menuCount > 2)
+    snprintf(menuLabel[2], sizeof menuLabel[2], "Status: %s", otaStatusLabel());
+
   // spring-damper scroll physics (sub-stepped)
   float rem = dt;
   while (rem > 0.0f) {
@@ -837,6 +853,30 @@ static void renderMenu(uint32_t now, float dt) {
 static bool scanReq = false, wasConn = false;
 static uint32_t lastConnTry = 0;
 
+static const char* otaStatusLabel() {
+  switch (otaStatus) {
+    case OTA_CHECKING: return "Checking...";
+    case OTA_CURRENT: return "Up to date";
+    case OTA_AVAILABLE: return "Update found";
+    case OTA_OFFLINE: return "No Wi-Fi connection";
+    case OTA_FAILED: return "Check failed";
+    case OTA_INSTALLING: return "Installing";
+    default: return "Not checked";
+  }
+}
+
+static const char* otaStatusKey() {
+  switch (otaStatus) {
+    case OTA_CHECKING: return "checking";
+    case OTA_CURRENT: return "current";
+    case OTA_AVAILABLE: return "available";
+    case OTA_OFFLINE: return "offline";
+    case OTA_FAILED: return "failed";
+    case OTA_INSTALLING: return "installing";
+    default: return "idle";
+  }
+}
+
 static String jsonEsc(const String& s) {
   String o; o.reserve(s.length() + 8);
   for (size_t i = 0; i < s.length(); i++) {
@@ -857,7 +897,8 @@ static String stateJson() {
   s += ",\"ip\":\""; s += c ? WiFi.localIP().toString() : String(""); s += "\"";
   s += ",\"saved\":\""; s += jsonEsc(savedSsid); s += "\"";
   s += ",\"rssi\":"; s += String(c ? WiFi.RSSI() : 0);
-  s += ",\"ap\":\"snowman setup\"}}";
+  s += ",\"ap\":\"snowman setup\"},\"ota\":{\"status\":\""; s += otaStatusKey();
+  s += "\",\"latest\":\""; s += jsonEsc(String(otaVer)); s += "\"}}";
   return s;
 }
 
@@ -908,6 +949,14 @@ static void handleWifiConnect() {
 }
 static void handleWifiForget() { forgetWifi(); sendJson("{\"ok\":true}"); }
 static void handleBoop() { triggerBoop(true); sendJson("{\"ok\":true}"); }
+static void handleOtaCheck() {
+  if (requestOtaCheck() || otaStatus == OTA_CHECKING) { sendJson("{\"ok\":true,\"status\":\"checking\"}"); return; }
+  if (otaStatus == OTA_OFFLINE) {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"wifi_disconnected\"}");
+    return;
+  }
+  server.send(409, "application/json", "{\"ok\":false,\"error\":\"update_in_progress\"}");
+}
 
 const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -938,6 +987,10 @@ select option{background:#0b1b20}
 <h1>&#9731;&#65039; Snowman Remote</h1><p class="sub" id="fw">connecting&hellip;</p>
 <section class="card"><h2>Live control</h2><div id="ctl"></div>
 <div class="row" style="margin-top:16px"><button class="btn main" id="boop">&#129365; Boop Carrot Nose</button></div></section>
+<section class="card"><h2>Firmware update</h2>
+<div class="row"><button class="btn main" id="ota-check">Check for update</button></div>
+<div class="st" id="ota-st">Not checked</div>
+</section>
 <section class="card"><h2>Wi-Fi setup</h2>
 <div class="row"><select id="ssid"><option>Scanning&hellip;</option></select><button class="btn" id="rescan" style="flex:0 0 auto">Rescan</button></div>
 <input id="pass" type="password" placeholder="Password (empty for open networks)" autocomplete="off">
@@ -951,7 +1004,10 @@ const CATS=[["bright","Brightness",["25%","50%","75%","100%"]],["snow","Snowfall
 async function api(u,o){const r=await fetch(u,o);return r.json()}
 function build(){const box=$('#ctl');CATS.forEach(([k,label,opts])=>{const d=document.createElement('div');d.className='group';const h=document.createElement('h3');h.textContent=label;const seg=document.createElement('div');seg.className='seg';seg.id='seg-'+k;opts.forEach((o,i)=>{const b=document.createElement('button');b.textContent=o;b.dataset.i=i;b.onclick=()=>setv(k,i);seg.appendChild(b)});d.appendChild(h);d.appendChild(seg);box.appendChild(d)})}
 function paint(s){$('#fw').textContent='Firmware v'+s.fw;for(const k in s.cfg)document.querySelectorAll('#seg-'+k+' button').forEach(b=>b.classList.toggle('on',+b.dataset.i===s.cfg[k]));
-const w=s.wifi;$('#wst').textContent=w.connected?('Connected to '+w.ssid+' \u00b7 '+w.ip+' \u00b7 http://snowman.local:1236 \u00b7 '+w.rssi+' dBm'):(w.saved?('Saved: '+w.saved+' \u2013 not connected'):'Not connected to a home network')}
+const w=s.wifi;$('#wst').textContent=w.connected?('Connected to '+w.ssid+' \u00b7 '+w.ip+' \u00b7 http://snowman.local:1236 \u00b7 '+w.rssi+' dBm'):(w.saved?('Saved: '+w.saved+' \u2013 not connected'):'Not connected to a home network');
+const o=s.ota,labels={idle:'Not checked',checking:'Checking...',current:'Up to date',available:'Update found',offline:'Connect Snowman to Wi-Fi',failed:'Check failed',installing:'Installing...'};
+$('#ota-st').textContent=(labels[o.status]||'Unknown')+(o.status==='available'&&o.latest?' (v'+o.latest+')':'');
+$('#ota-check').disabled=['checking','available','installing'].includes(o.status)}
 async function setv(k,i){try{paint(await api('/set?k='+k+'&v='+i))}catch(e){}}
 let scanning=false;
 async function scan(re){if(scanning)return;scanning=true;$('#scanst').textContent='Scanning\u2026';try{let d=await api('/scan'+(re?'?rescan=1':''));let n=0;while(d.scanning&&n++<40){await sleep(1200);d=await api('/scan')}
@@ -962,6 +1018,7 @@ async function connect(){const ssid=$('#ssid').value;if(!ssid)return;$('#wst').t
 try{await fetch('/wifi/connect',{method:'POST',body:new URLSearchParams({ssid:ssid,pass:$('#pass').value})})}catch(e){}
 for(let i=0;i<25;i++){await sleep(1000);try{const s=await api('/api/state');paint(s);if(s.wifi.connected)break}catch(e){}}}
 $('#boop').onclick=()=>fetch('/boop');$('#rescan').onclick=()=>scan(true);$('#conn').onclick=connect;
+$('#ota-check').onclick=async()=>{try{const d=await api('/ota/check',{method:'POST'});if(!d.ok)$('#ota-st').textContent=d.error==='wifi_disconnected'?'Connect Snowman to home Wi-Fi first':'Update check unavailable'}catch(e){$('#ota-st').textContent='Could not request update check'}};
 $('#forget').onclick=async()=>{try{await fetch('/wifi/forget')}catch(e){}};
 build();scan(false);
 async function poll(){try{paint(await api('/api/state'))}catch(e){}setTimeout(poll,2500)}poll();
@@ -985,6 +1042,7 @@ static void startWeb() {
   server.on("/set", HTTP_GET, handleSet);
   server.on("/scan", HTTP_GET, handleScan);
   server.on("/boop", HTTP_GET, handleBoop);
+  server.on("/ota/check", HTTP_POST, handleOtaCheck);
   server.on("/wifi/connect", HTTP_POST, handleWifiConnect);
   server.on("/wifi/forget", HTTP_GET, handleWifiForget);
   server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
@@ -1016,7 +1074,6 @@ static void wifiMaintain(uint32_t now) {
 static volatile bool otaFound = false;
 static volatile bool otaBusy = false;
 static volatile uint32_t otaBackoffUntil = 0;
-static char otaVer[28] = {0};
 
 static String rawBase() {
   String u = GITHUB_REPO_URL; u.trim();
@@ -1025,6 +1082,19 @@ static String rawBase() {
   int p = u.indexOf("github.com/");
   if (p < 0) return "";
   return "https://raw.githubusercontent.com/" + u.substring(p + 11) + "/HEAD/";
+}
+
+static bool requestOtaCheck() {
+  if (otaBusy || otaFound || otaStatus == OTA_CHECKING) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    otaVer[0] = 0;
+    otaStatus = OTA_OFFLINE;
+    return false;
+  }
+  otaVer[0] = 0;
+  otaStatus = OTA_CHECKING;
+  otaCheckRequested = true;
+  return true;
 }
 
 static bool fetchRemoteVersion(char* out, size_t n) {
@@ -1050,30 +1120,51 @@ static volatile int bootResult = 0;     // 0 pending, 1 up to date, 2 update ava
 static void otaTask(void*) {
   // ---- one-shot boot check (drives the "Checking for update" animation)
   {
+    otaStatus = OTA_CHECKING;
     uint32_t t0 = millis();
     bool placeholder = GITHUB_REPO_URL.indexOf("YOUR_USERNAME") >= 0;
-    if (placeholder || !savedSsid.length()) bootResult = 3;
+    if (placeholder || !savedSsid.length()) { bootResult = 3; otaStatus = OTA_OFFLINE; }
     else {
       while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) vTaskDelay(pdMS_TO_TICKS(100));
       char v[28];
       if (WiFi.status() == WL_CONNECTED && fetchRemoteVersion(v, sizeof v)) {
-        if (strcmp(v, CURRENT_FIRMWARE_VERSION) != 0) { strncpy(otaVer, v, 27); otaVer[27] = 0; bootResult = 2; }
-        else bootResult = 1;
-      } else bootResult = 3;
+        if (strcmp(v, CURRENT_FIRMWARE_VERSION) != 0) {
+          strncpy(otaVer, v, 27); otaVer[27] = 0;
+          otaStatus = OTA_AVAILABLE;
+          bootResult = 2;
+        } else { otaStatus = OTA_CURRENT; bootResult = 1; }
+      } else { otaStatus = WiFi.status() == WL_CONNECTED ? OTA_FAILED : OTA_OFFLINE; bootResult = 3; }
     }
   }
-  // ---- periodic check, only when AUTO_UPDATE = 1
+  // ---- periodic and requested checks
   uint32_t last = millis();
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(500));
-    if (!AUTO_UPDATE) continue;
+    bool manual = otaCheckRequested;
+    if (!manual && !AUTO_UPDATE) continue;
     uint32_t now = millis();
-    if (now - last < OTA_INTERVAL_MS) continue;
-    if (WiFi.status() != WL_CONNECTED || otaFound || otaBusy || now < otaBackoffUntil) continue;
+    if (otaBusy) continue;
+    if (!manual && (now - last < OTA_INTERVAL_MS || WiFi.status() != WL_CONNECTED || otaFound || now < otaBackoffUntil)) continue;
+    if (manual) {
+      otaCheckRequested = false;
+      if (otaFound) { otaStatus = OTA_AVAILABLE; continue; }
+      if (WiFi.status() != WL_CONNECTED) { otaStatus = OTA_OFFLINE; continue; }
+    }
     last = now;
-    if (GITHUB_REPO_URL.indexOf("YOUR_USERNAME") >= 0) continue;
+    if (GITHUB_REPO_URL.indexOf("YOUR_USERNAME") >= 0) { otaStatus = OTA_FAILED; continue; }
+    otaStatus = OTA_CHECKING;
+    otaVer[0] = 0;
     char v[28];
-    if (fetchRemoteVersion(v, sizeof v) && strcmp(v, CURRENT_FIRMWARE_VERSION) != 0) { strncpy(otaVer, v, 27); otaVer[27] = 0; otaFound = true; }
+    if (fetchRemoteVersion(v, sizeof v)) {
+      if (strcmp(v, CURRENT_FIRMWARE_VERSION) == 0) {
+        otaFound = false;
+        otaStatus = OTA_CURRENT;
+      } else {
+        strncpy(otaVer, v, 27); otaVer[27] = 0;
+        otaStatus = OTA_AVAILABLE;
+        if (AUTO_UPDATE) otaFound = true;
+      }
+    } else otaStatus = OTA_FAILED;
   }
 }
 
@@ -1091,6 +1182,7 @@ static void drawOtaScreen(float frac, const char* top, const char* big, int bigS
 
 static bool runUpdate() {
   otaBusy = true;
+  otaStatus = OTA_INSTALLING;
   String base = rawBase();
   String url = base + "firmware.bin?t=" + String(millis());
   WiFiClientSecure client; client.setInsecure();
@@ -1397,7 +1489,7 @@ void loop() {
       float rem = 5.0f - (now - stStart) * 0.001f;
       if (tap) { otaFound = false; otaBackoffUntil = now + 300000u; afterOta(now); break; }   // tap = skip this update for 5 min
       if (rem <= 0.0f) {
-        if (!runUpdate()) { state = S_OTA_FAIL; stStart = millis(); otaFound = false; otaBackoffUntil = millis() + 300000u; }
+        if (!runUpdate()) { state = S_OTA_FAIL; stStart = millis(); otaFound = false; otaStatus = OTA_FAILED; otaBackoffUntil = millis() + 300000u; }
         break;
       }
       char num[4]; snprintf(num, sizeof num, "%d", (int)ceilf(rem));
