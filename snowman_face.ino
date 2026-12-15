@@ -44,7 +44,7 @@ const char* CURRENT_FIRMWARE_VERSION = "1.0.0";
 // 0 = OFF: at boot the sketch still checks your repo (update animation, ~5 s) but never installs by itself.
 //          (If an update is found you can hold BOOT on the "Update available" screen to install it.)
 // 1 = ON : installs automatically when version.txt differs (at boot and every 30 s while running).
-const int AUTO_UPDATE = 0;
+const int AUTO_UPDATE = 1;
 // ===========================================================================
 
 static const int TFT_SCLK = 4;
