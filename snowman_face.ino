@@ -39,10 +39,10 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.9";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.10";
 
 // 0 = OFF: checks for updates but waits for "Install update" in the Version menu.
-// 1 = ON : checks at boot and every 30 s, then installs newer versions automatically.
+// 1 = ON : checks at boot and every 30 s; offers newer versions for 15 s before installing.
 const int AUTO_UPDATE = 1;
 // ===========================================================================
 
@@ -60,6 +60,10 @@ static const uint32_t SPLASH_MS       = 5200;
 static const uint32_t MOOD_PERIOD_MS  = 18000;
 static const uint32_t BOOT_WIFI_TIMEOUT_MS = 20000;  // show the Wi-Fi animation for up to 20 seconds
 static const uint32_t BOOT_WIFI_MIN_MS = 1200;
+static const uint32_t OTA_OFFER_MS = 15000;
+static const uint32_t OTA_CHECK_SCREEN_MAX_MS = 30000;
+static const uint32_t OTA_RETRY_DELAY_MS = 1500;
+static const uint8_t OTA_CHECK_ATTEMPTS = 3;
 
 // ---- eye / motion tuning ----
 static const int   EYE_R      = 16;      // eye radius in pixels (was 11)
@@ -755,7 +759,7 @@ static void forgetWifi() {
   WiFi.disconnect(false);
 }
 
-enum State { S_BOOT, S_WIFI_FAIL, S_SPLASH, S_FACE_IN, S_SNOW, S_TO_MENU, S_MENU, S_TO_SNOW, S_OTA_COUNT, S_OTA_FAIL };
+enum State { S_BOOT, S_OTA_CHECK, S_OTA_REVEAL, S_SPLASH, S_FACE_IN, S_SNOW, S_TO_MENU, S_MENU, S_TO_SNOW, S_OTA_COUNT, S_OTA_FAIL };
 static State state = S_BOOT;
 static uint32_t stStart = 0;
 
@@ -1157,7 +1161,7 @@ static bool fetchRemoteVersion(char* out, size_t n) {
   WiFiClientSecure client; client.setInsecure();
   HTTPClient http;
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  http.setTimeout(10000);
+  http.setTimeout(8000);
   if (!http.begin(client, url)) {
     Serial.println("[ota] Version request HTTP begin failed");
     return false;
@@ -1180,6 +1184,18 @@ static bool fetchRemoteVersion(char* out, size_t n) {
   return ok;
 }
 
+static bool fetchRemoteVersionWithRetries(char* out, size_t n) {
+  for (uint8_t attempt = 1; attempt <= OTA_CHECK_ATTEMPTS; attempt++) {
+    if (WiFi.status() == WL_CONNECTED && fetchRemoteVersion(out, n)) return true;
+    Serial.printf("[ota] Version check attempt %u/%u failed\n",
+                  (unsigned)attempt, (unsigned)OTA_CHECK_ATTEMPTS);
+    if (attempt < OTA_CHECK_ATTEMPTS) {
+      vTaskDelay(pdMS_TO_TICKS(OTA_RETRY_DELAY_MS));
+    }
+  }
+  return false;
+}
+
 static void otaTask(void*) {
   uint32_t wifiStart = millis();
   while (savedSsid.length() && WiFi.status() != WL_CONNECTED &&
@@ -1191,7 +1207,7 @@ static void otaTask(void*) {
     otaStatus = OTA_CHECKING;
     Serial.printf("[ota] Wi-Fi connected to %s; checking GitHub\n", WiFi.SSID().c_str());
     char v[28];
-    if (fetchRemoteVersion(v, sizeof v)) {
+    if (fetchRemoteVersionWithRetries(v, sizeof v)) {
       if (offered(v)) {
         strncpy(otaVer, v, 27); otaVer[27] = 0;
         otaStatus = OTA_AVAILABLE;
@@ -1224,7 +1240,7 @@ static void otaTask(void*) {
     otaStatus = OTA_CHECKING;
     otaVer[0] = 0;
     char v[28];
-    if (fetchRemoteVersion(v, sizeof v)) {
+    if (fetchRemoteVersionWithRetries(v, sizeof v)) {
       if (offered(v)) {
         strncpy(otaVer, v, 27); otaVer[27] = 0;
         otaStatus = OTA_AVAILABLE;
@@ -1237,21 +1253,83 @@ static void otaTask(void*) {
   }
 }
 
-static void drawOtaScreen(float frac, const char* top, const char* big, int bigSize, const char* bottom, uint16_t col) {
-  frac = clampf(frac, 0.0f, 1.0f);
-  fillSnow(104, 76);
-  blendBlob(120, 112, 94, C565(80, 175, 205), 22);
-  canvas.fillRoundRect(20, 18, 200, 204, 24, C565(252, 254, 255));
-  canvas.drawRoundRect(20, 18, 200, 204, 24, C565(198, 222, 231));
-  canvas.drawRoundRect(22, 20, 196, 200, 22, C565(231, 241, 245));
+static uint16_t fadeToWhite(int r, int g, int b, float amount) {
+  amount = clampf(amount, 0.0f, 1.0f);
+  return C565(255 - (int)((255 - r) * amount),
+              255 - (int)((255 - g) * amount),
+              255 - (int)((255 - b) * amount));
+}
 
-  uint16_t track = C565(222, 235, 240);
-  drawRing(120, 112, 66, 7, 1.0f, track);
-  drawRing(120, 112, 66, 7, frac, col);
+static void drawMorphingDot(int cx, int cy, uint32_t now, float alpha) {
+  const int points = 16;
+  const float phase = fmodf(now * 0.001f, 3.0f);
+  const float blend = easeIO(phase - floorf(phase));
+  const uint16_t color = fadeToWhite(43, 157, 193, alpha);
+  int x[points], y[points];
+
+  for (int i = 0; i < points; i++) {
+    float angle = (6.283185307f * i) / points;
+    float c = cosf(angle), s = sinf(angle);
+    float circleRadius = 8.0f;
+    float squareRadius = 11.0f / fmaxf(fabsf(c), fabsf(s));
+    float diamondRadius = 11.0f / (fabsf(c) + fabsf(s));
+    float radius;
+    if (phase < 1.0f) radius = circleRadius + (squareRadius - circleRadius) * blend;
+    else if (phase < 2.0f) radius = squareRadius + (diamondRadius - squareRadius) * blend;
+    else radius = diamondRadius + (circleRadius - diamondRadius) * blend;
+    x[i] = cx + (int)(cosf(angle) * radius);
+    y[i] = cy + (int)(sinf(angle) * radius);
+  }
+  for (int i = 0; i < points; i++) {
+    int next = (i + 1) % points;
+    canvas.fillTriangle(cx, cy, x[i], y[i], x[next], y[next], color);
+  }
+}
+
+static void drawLoaderScreen(uint32_t now, const char* title, const char* detail, float alpha) {
+  canvas.fillScreen(0xffff);
+  drawMorphingDot(120, 91, now, alpha);
+  canvas.setFont(&FreeSansBold12pt7b);
+  textCenter(title, 120, 158, fadeToWhite(31, 51, 61, alpha));
   canvas.setFont(&FreeSans9pt7b);
-  textCenter(top, 120, 54, C565(91, 126, 141));
-  textCenterDefault(big, 120, 96, bigSize, C565(28, 54, 67));
-  textCenter(bottom, 120, 190, C565(91, 126, 141));
+  textCenter(detail, 120, 183, fadeToWhite(99, 119, 128, alpha));
+}
+
+static void drawUpdateAvailableScreen(uint32_t now, uint32_t elapsed) {
+  uint32_t remainingMs = elapsed < OTA_OFFER_MS ? OTA_OFFER_MS - elapsed : 0;
+  uint32_t remainingSeconds = (remainingMs + 999) / 1000;
+  float progress = clampf((float)elapsed / OTA_OFFER_MS, 0.0f, 1.0f);
+  char version[32], countdown[32];
+  snprintf(version, sizeof version, "v%s", otaVer);
+  snprintf(countdown, sizeof countdown, "Installing in %us", (unsigned)remainingSeconds);
+
+  canvas.fillScreen(0xffff);
+  drawMorphingDot(120, 42, now, 0.8f);
+  canvas.setFont(&FreeSansBold12pt7b);
+  textCenter("An update is available", 120, 88, C565(31, 51, 61));
+  canvas.setFont(&FreeSans9pt7b);
+  textCenter(version, 120, 116, C565(67, 117, 137));
+  textCenter(countdown, 120, 151, C565(45, 93, 112));
+  canvas.drawRoundRect(34, 169, 172, 8, 4, C565(205, 220, 226));
+  int width = (int)(168.0f * progress);
+  if (width > 0) canvas.fillRoundRect(36, 171, width, 4, 2, C565(43, 157, 193));
+  textCenter("Press BOOT to cancel", 120, 207, C565(99, 119, 128));
+  present(1.0f);
+}
+
+static void drawOtaScreen(float frac, const char* top, const char* big,
+                          int bigSize, const char* bottom) {
+  frac = clampf(frac, 0.0f, 1.0f);
+  canvas.fillScreen(0xffff);
+  drawMorphingDot(120, 56, millis(), 1.0f);
+  canvas.setFont(&FreeSans9pt7b);
+  textCenter(top, 120, 111, C565(91, 126, 141));
+  textCenterDefault(big, 120, 126, bigSize, C565(28, 54, 67));
+  canvas.drawRoundRect(34, 183, 172, 8, 4, C565(205, 220, 226));
+  int width = (int)(168.0f * frac);
+  if (width > 0) canvas.fillRoundRect(36, 185, width, 4, 2, C565(43, 157, 193));
+  canvas.setFont(&FreeSans9pt7b);
+  textCenter(bottom, 120, 213, C565(91, 126, 141));
   present(1.0f);
 }
 
@@ -1269,7 +1347,7 @@ static bool runUpdate() {
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
   http.setTimeout(15000);
   bool ok = false;
-  drawOtaScreen(0.0f, "Updating", "0%", 5, "do not power off", C565(110, 235, 255));
+  drawOtaScreen(0.0f, "Updating firmware", "0%", 5, "Do not power off");
   Serial.printf("[ota] Downloading firmware from %s\n", url.c_str());
   if (!http.begin(client, url)) {
     Serial.println("[ota] HTTP begin failed");
@@ -1312,7 +1390,7 @@ static bool runUpdate() {
             lastDraw = millis();
             float frac = len > 0 ? (float)total / (float)len : 0.0f;
             char pc[8]; snprintf(pc, sizeof pc, "%d%%", (int)(frac * 100.0f + 0.5f));
-            drawOtaScreen(frac, "Updating", pc, 5, "do not power off", C565(110, 235, 255));
+            drawOtaScreen(frac, "Updating firmware", pc, 5, "Do not power off");
           }
         }
         if (!bad && (len < 0 || total == (size_t)len)) {
@@ -1336,103 +1414,12 @@ static bool runUpdate() {
   http.end();
   if (ok) {
     prefs.putString("tried", String(otaVer));
-    drawOtaScreen(1.0f, "Updated", "100%", 5, "rebooting...", C565(120, 255, 170));
+    drawOtaScreen(1.0f, "Update complete", "100%", 5, "Rebooting...");
     delay(900);
     ESP.restart();
   }
   otaBusy = false;
   return ok;
-}
-
-static inline uint16_t sc565(int r, int g, int b, float f) { return C565((int)(r * f), (int)(g * f), (int)(b * f)); }
-
-static void drawWifiArc(int cx, int cy, int r, uint16_t col) {
-  float prev = 225.0f * 0.017453293f;
-  int px = cx + (int)(cosf(prev) * r);
-  int py = cy + (int)(sinf(prev) * r);
-  for (int deg = 228; deg <= 315; deg += 3) {
-    float a = deg * 0.017453293f;
-    int x = cx + (int)(cosf(a) * r);
-    int y = cy + (int)(sinf(a) * r);
-    canvas.drawLine(px, py, x, y, col);
-    canvas.drawLine(px, py + 1, x, y + 1, col);
-    px = x; py = y;
-  }
-}
-
-static void drawWifiConnectScreen(uint32_t now, bool connected) {
-  const uint16_t ink = C565(28, 54, 67);
-  const uint16_t active = C565(40, 151, 190);
-  const int cx = 120, cy = 100;
-  const int radii[] = {27, 45, 63};
-  const float t = now * 0.001f;
-  const bool setupOnly = !savedSsid.length();
-
-  fillSnow(105, 78);
-  blendBlob(cx, cy, 97, C565(71, 171, 199), 24);
-  canvas.fillRoundRect(20, 18, 200, 204, 24, C565(252, 254, 255));
-  canvas.drawRoundRect(20, 18, 200, 204, 24, C565(198, 222, 231));
-  canvas.drawRoundRect(22, 20, 196, 200, 22, C565(231, 241, 245));
-
-  for (int i = 0; i < 3; i++) {
-    int r = radii[i];
-    float level = connected ? 1.0f : 0.22f + 0.78f * (0.5f + 0.5f * sinf(t * 2.1f - i * 0.55f));
-    uint16_t arc = C565(192 - (int)(150 * level),
-                        219 - (int)(66 * level),
-                        229 - (int)(24 * level));
-    drawWifiArc(cx, cy, r, arc);
-  }
-
-  float pulse = connected ? 1.0f : 0.72f + 0.28f * sinf(t * 2.1f);
-  canvas.fillCircle(cx, cy + 15, 6, sc565(40, 151, 190, pulse));
-
-  canvas.setFont(&FreeSans9pt7b);
-  textCenter("SNOWMAN WI-FI", 120, 48, C565(110, 150, 164));
-  canvas.setFont(&FreeSansBold12pt7b);
-  textCenter(connected ? "Connected" : (setupOnly ? "Setup hotspot" : "Connecting"),
-             120, 174, ink);
-  canvas.setFont(&FreeSans9pt7b);
-  if (connected) {
-    textCenter("Update check runs in background", 120, 196, C565(91, 126, 141));
-  } else if (!setupOnly) {
-    char ssid[23];
-    snprintf(ssid, sizeof ssid, "%.20s", savedSsid.c_str());
-    textCenter(ssid, 120, 196, C565(91, 126, 141));
-  } else {
-    textCenter("Open setup hotspot to add Wi-Fi", 120, 196, C565(91, 126, 141));
-  }
-
-  const int bx = 48, by = 210, bw = 144, bh = 5, segment = 42;
-  canvas.fillRoundRect(bx, by, bw, bh, 2, C565(224, 236, 240));
-  if (connected || setupOnly) {
-    canvas.fillRoundRect(bx, by, bw, bh, 2, active);
-  } else {
-    float sweep = 0.5f - 0.5f * cosf(t * 1.15f);
-    int sx = bx + (int)(sweep * (bw - segment));
-    canvas.fillRoundRect(sx, by, segment, bh, 2, active);
-  }
-}
-
-static void drawWifiFailScreen(uint32_t now) {
-  fillSnow(105, 78);
-  blendBlob(120, 100, 97, C565(210, 108, 104), 15);
-  canvas.fillRoundRect(20, 18, 200, 204, 24, C565(252, 254, 255));
-  canvas.drawRoundRect(20, 18, 200, 204, 24, C565(198, 222, 231));
-  const int cx = 120, cy = 100;
-  uint16_t pale = C565(218, 228, 232);
-  uint16_t red = C565(220, 75, 70);
-  drawWifiArc(cx, cy, 27, pale);
-  drawWifiArc(cx, cy, 45, pale);
-  drawWifiArc(cx, cy, 63, pale);
-  canvas.fillCircle(cx, cy + 15, 6, pale);
-  float pulse = 0.72f + 0.28f * sinf(now * 0.003f);
-  uint16_t mark = sc565(220, 75, 70, pulse);
-  canvas.drawLine(97, 77, 143, 123, mark);
-  canvas.drawLine(143, 77, 97, 123, mark);
-  canvas.setFont(&FreeSansBold12pt7b);
-  textCenter("Not connected", 120, 174, red);
-  canvas.setFont(&FreeSans9pt7b);
-  textCenter("Setup hotspot is still available", 120, 196, C565(91, 126, 141));
 }
 
 // ================================ MAIN =======================================
@@ -1514,20 +1501,46 @@ void loop() {
     case S_BOOT: {
       uint32_t elapsed = now - stStart;
       bool connected = WiFi.status() == WL_CONNECTED;
-      drawWifiConnectScreen(now, connected);
+      drawLoaderScreen(now, connected ? "Connected to Wi-Fi" : "Connecting to Wi-Fi",
+                       connected ? WiFi.SSID().c_str() :
+                       (savedSsid.length() ? "Connecting to saved network" : "Setup hotspot is ready"),
+                       1.0f);
       present(1.0f);
       if ((connected || !savedSsid.length()) && elapsed >= BOOT_WIFI_MIN_MS) {
-        gotoSplash(now);
+        state = S_OTA_CHECK;
+        stStart = now;
       } else if (elapsed >= BOOT_WIFI_TIMEOUT_MS) {
-        state = S_WIFI_FAIL;
+        state = S_OTA_CHECK;
         stStart = now;
       }
       break;
     }
-    case S_WIFI_FAIL: {
-      drawWifiFailScreen(now);
+    case S_OTA_CHECK: {
+      drawLoaderScreen(now, "Checking for updates", "GitHub releases", 1.0f);
+      bool complete = otaStatus == OTA_AVAILABLE || otaStatus == OTA_CURRENT ||
+                      otaStatus == OTA_OFFLINE || otaStatus == OTA_FAILED;
+      if (complete || now - stStart >= OTA_CHECK_SCREEN_MAX_MS) {
+        state = S_OTA_REVEAL;
+        stStart = now;
+      }
+      break;
+    }
+    case S_OTA_REVEAL: {
+      uint32_t elapsed = now - stStart;
+      float fade = 1.0f - easeIO(clampf((float)elapsed / 650.0f, 0.0f, 1.0f));
+      const char* result = otaStatus == OTA_AVAILABLE ? "Update found" :
+                           otaStatus == OTA_OFFLINE ? "No Wi-Fi connection" :
+                           otaStatus == OTA_FAILED ? "GitHub check failed" : "Already up to date";
+      drawLoaderScreen(now, "Checking for updates", result, fade);
       present(1.0f);
-      if (now - stStart >= 2500) gotoSplash(now);
+      if (elapsed >= 650) {
+        if (otaStatus == OTA_AVAILABLE && otaFound) {
+          state = S_OTA_COUNT;
+          stStart = now;
+        } else {
+          gotoSplash(now);
+        }
+      }
       break;
     }
     case S_SPLASH: {                                 // "made by timmethy"
@@ -1556,7 +1569,7 @@ void loop() {
     }
     case S_SNOW: {
       if (tap) { enterMenu(); break; }
-      if (otaFound && now >= otaBackoffUntil) { state = S_OTA_COUNT; stStart = now; break; }
+      if (otaFound && now >= otaBackoffUntil) { state = S_OTA_REVEAL; stStart = now; break; }
       updateSnowman(dt, now);
       renderSnowman(now);
       present(1.0f);
@@ -1585,19 +1598,17 @@ void loop() {
       break;
     }
     case S_OTA_COUNT: {
-      float rem = 5.0f - (now - stStart) * 0.001f;
-      if (tap) { otaFound = false; otaBackoffUntil = now + 300000u; afterOta(now); break; }   // tap = skip this update for 5 min
-      if (rem <= 0.0f) {
+      uint32_t elapsed = now - stStart;
+      if (tap || hold) { otaFound = false; otaBackoffUntil = now + 300000u; afterOta(now); break; }
+      if (elapsed >= OTA_OFFER_MS) {
         if (!runUpdate()) { state = S_OTA_FAIL; stStart = millis(); otaFound = false; otaStatus = OTA_FAILED; otaBackoffUntil = millis() + 300000u; }
         break;
       }
-      char num[4]; snprintf(num, sizeof num, "%d", (int)ceilf(rem));
-      char ver[48]; snprintf(ver, sizeof ver, "%s > %s", CURRENT_FIRMWARE_VERSION, otaVer);
-      drawOtaScreen(rem / 5.0f, "Update found", num, 6, ver, C565(110, 235, 255));
+      drawUpdateAvailableScreen(now, elapsed);
       break;
     }
     case S_OTA_FAIL: {
-      drawOtaScreen(1.0f, "Update failed", "!", 6, "will retry later", C565(255, 110, 90));
+      drawOtaScreen(1.0f, "Update failed", "!", 6, "Will retry later");
       if (now - stStart > 3000) afterOta(now);
       break;
     }
