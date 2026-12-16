@@ -39,7 +39,7 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.8";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.9";
 
 // 0 = OFF: checks for updates but waits for "Install update" in the Version menu.
 // 1 = ON : checks at boot and every 30 s, then installs newer versions automatically.
@@ -1238,14 +1238,20 @@ static void otaTask(void*) {
 }
 
 static void drawOtaScreen(float frac, const char* top, const char* big, int bigSize, const char* bottom, uint16_t col) {
-  memset(FB, 0, (size_t)SCR_W * SCR_H * 2);
-  drawRing(120, 120, 102, 9, 1.0f, C565(16, 34, 42));
-  drawRing(120, 120, 102, 9, frac, col);
+  frac = clampf(frac, 0.0f, 1.0f);
+  fillSnow(104, 76);
+  blendBlob(120, 112, 94, C565(80, 175, 205), 22);
+  canvas.fillRoundRect(20, 18, 200, 204, 24, C565(252, 254, 255));
+  canvas.drawRoundRect(20, 18, 200, 204, 24, C565(198, 222, 231));
+  canvas.drawRoundRect(22, 20, 196, 200, 22, C565(231, 241, 245));
+
+  uint16_t track = C565(222, 235, 240);
+  drawRing(120, 112, 66, 7, 1.0f, track);
+  drawRing(120, 112, 66, 7, frac, col);
   canvas.setFont(&FreeSans9pt7b);
-  textCenter(top, 120, 76, C565(170, 215, 225));
-  textCenterDefault(big, 120, 120 - (bigSize * 8) / 2 , bigSize, C565(240, 252, 255));
-  canvas.setFont(&FreeSans9pt7b);
-  textCenter(bottom, 120, 176, C565(130, 175, 190));
+  textCenter(top, 120, 54, C565(91, 126, 141));
+  textCenterDefault(big, 120, 96, bigSize, C565(28, 54, 67));
+  textCenter(bottom, 120, 190, C565(91, 126, 141));
   present(1.0f);
 }
 
@@ -1344,80 +1350,89 @@ static void drawWifiArc(int cx, int cy, int r, uint16_t col) {
   float prev = 225.0f * 0.017453293f;
   int px = cx + (int)(cosf(prev) * r);
   int py = cy + (int)(sinf(prev) * r);
-  for (int deg = 230; deg <= 315; deg += 5) {
+  for (int deg = 228; deg <= 315; deg += 3) {
     float a = deg * 0.017453293f;
     int x = cx + (int)(cosf(a) * r);
     int y = cy + (int)(sinf(a) * r);
     canvas.drawLine(px, py, x, y, col);
+    canvas.drawLine(px, py + 1, x, y + 1, col);
     px = x; py = y;
   }
 }
 
-static void drawWifiConnectScreen(uint32_t now, uint32_t elapsed, bool connected) {
-  const uint16_t bg = C565(248, 251, 252);
-  const uint16_t ink = C565(30, 48, 58);
-  const uint16_t active = C565(35, 155, 190);
-  canvas.fillScreen(bg);
-
-  const int cx = 120, cy = 105;
-  const int radii[] = {22, 36, 50};
+static void drawWifiConnectScreen(uint32_t now, bool connected) {
+  const uint16_t ink = C565(28, 54, 67);
+  const uint16_t active = C565(40, 151, 190);
+  const int cx = 120, cy = 100;
+  const int radii[] = {27, 45, 63};
   const float t = now * 0.001f;
-  const float pulse = 0.5f + 0.5f * sinf(t * 2.4f);
-  const uint16_t idle = C565(218, 228, 232);
+  const bool setupOnly = !savedSsid.length();
+
+  fillSnow(105, 78);
+  blendBlob(cx, cy, 97, C565(71, 171, 199), 24);
+  canvas.fillRoundRect(20, 18, 200, 204, 24, C565(252, 254, 255));
+  canvas.drawRoundRect(20, 18, 200, 204, 24, C565(198, 222, 231));
+  canvas.drawRoundRect(22, 20, 196, 200, 22, C565(231, 241, 245));
 
   for (int i = 0; i < 3; i++) {
     int r = radii[i];
-    drawWifiArc(cx, cy, r, idle);
-    float phase = fmodf(t * 0.65f + i * 0.29f, 1.0f);
-    float a = (230.0f + phase * 85.0f) * 0.017453293f;
-    int dx = cx + (int)(cosf(a) * r);
-    int dy = cy + (int)(sinf(a) * r);
-    canvas.fillCircle(dx, dy, 2, active);
+    float level = connected ? 1.0f : 0.22f + 0.78f * (0.5f + 0.5f * sinf(t * 2.1f - i * 0.55f));
+    uint16_t arc = C565(192 - (int)(150 * level),
+                        219 - (int)(66 * level),
+                        229 - (int)(24 * level));
+    drawWifiArc(cx, cy, r, arc);
   }
 
-  int waveR = 10 + (int)(pulse * 13.0f);
-  canvas.drawCircle(cx, cy + 12, waveR, sc565(35, 155, 190, 0.16f + 0.28f * (1.0f - pulse)));
-  canvas.fillCircle(cx, cy + 12, 5 + (int)(pulse * 2.0f), active);
+  float pulse = connected ? 1.0f : 0.72f + 0.28f * sinf(t * 2.1f);
+  canvas.fillCircle(cx, cy + 15, 6, sc565(40, 151, 190, pulse));
 
+  canvas.setFont(&FreeSans9pt7b);
+  textCenter("SNOWMAN WI-FI", 120, 48, C565(110, 150, 164));
   canvas.setFont(&FreeSansBold12pt7b);
-  bool setupOnly = !savedSsid.length();
-  textCenter(connected ? "Wi-Fi connected" : (setupOnly ? "Setup hotspot ready" : "Connecting to Wi-Fi"),
-             120, 176, ink);
+  textCenter(connected ? "Connected" : (setupOnly ? "Setup hotspot" : "Connecting"),
+             120, 174, ink);
   canvas.setFont(&FreeSans9pt7b);
   if (connected) {
-    textCenter("Checking for updates in background", 120, 198, C565(95, 116, 126));
+    textCenter("Update check runs in background", 120, 196, C565(91, 126, 141));
   } else if (!setupOnly) {
-    char ssid[25];
-    snprintf(ssid, sizeof ssid, "Network: %.18s", savedSsid.c_str());
-    textCenter(ssid, 120, 198, C565(95, 116, 126));
+    char ssid[23];
+    snprintf(ssid, sizeof ssid, "%.20s", savedSsid.c_str());
+    textCenter(ssid, 120, 196, C565(91, 126, 141));
   } else {
-    textCenter("Connect to snowman setup to add Wi-Fi", 120, 198, C565(95, 116, 126));
+    textCenter("Open setup hotspot to add Wi-Fi", 120, 196, C565(91, 126, 141));
   }
 
-  canvas.drawRoundRect(42, 218, 156, 8, 4, idle);
-  float progress = connected ? 1.0f : (float)elapsed / (float)BOOT_WIFI_TIMEOUT_MS;
-  progress = easeOut(clampf(progress, 0.0f, 1.0f));
-  int width = (int)(152.0f * progress);
-  if (width > 0) canvas.fillRoundRect(44, 220, width, 4, 2, active);
+  const int bx = 48, by = 210, bw = 144, bh = 5, segment = 42;
+  canvas.fillRoundRect(bx, by, bw, bh, 2, C565(224, 236, 240));
+  if (connected || setupOnly) {
+    canvas.fillRoundRect(bx, by, bw, bh, 2, active);
+  } else {
+    float sweep = 0.5f - 0.5f * cosf(t * 1.15f);
+    int sx = bx + (int)(sweep * (bw - segment));
+    canvas.fillRoundRect(sx, by, segment, bh, 2, active);
+  }
 }
 
 static void drawWifiFailScreen(uint32_t now) {
-  canvas.fillScreen(C565(248, 251, 252));
-  const int cx = 120, cy = 105;
+  fillSnow(105, 78);
+  blendBlob(120, 100, 97, C565(210, 108, 104), 15);
+  canvas.fillRoundRect(20, 18, 200, 204, 24, C565(252, 254, 255));
+  canvas.drawRoundRect(20, 18, 200, 204, 24, C565(198, 222, 231));
+  const int cx = 120, cy = 100;
   uint16_t pale = C565(218, 228, 232);
   uint16_t red = C565(220, 75, 70);
-  drawWifiArc(cx, cy, 22, pale);
-  drawWifiArc(cx, cy, 36, pale);
-  drawWifiArc(cx, cy, 50, pale);
-  canvas.fillCircle(cx, cy + 10, 6, pale);
-  float pulse = 0.7f + 0.3f * sinf(now * 0.004f);
+  drawWifiArc(cx, cy, 27, pale);
+  drawWifiArc(cx, cy, 45, pale);
+  drawWifiArc(cx, cy, 63, pale);
+  canvas.fillCircle(cx, cy + 15, 6, pale);
+  float pulse = 0.72f + 0.28f * sinf(now * 0.003f);
   uint16_t mark = sc565(220, 75, 70, pulse);
-  canvas.drawLine(94, 80, 146, 132, mark);
-  canvas.drawLine(146, 80, 94, 132, mark);
+  canvas.drawLine(97, 77, 143, 123, mark);
+  canvas.drawLine(143, 77, 97, 123, mark);
   canvas.setFont(&FreeSansBold12pt7b);
-  textCenter("Wi-Fi not connected", 120, 176, red);
+  textCenter("Not connected", 120, 174, red);
   canvas.setFont(&FreeSans9pt7b);
-  textCenter("Setup hotspot stays available", 120, 198, C565(95, 116, 126));
+  textCenter("Setup hotspot is still available", 120, 196, C565(91, 126, 141));
 }
 
 // ================================ MAIN =======================================
@@ -1499,7 +1514,7 @@ void loop() {
     case S_BOOT: {
       uint32_t elapsed = now - stStart;
       bool connected = WiFi.status() == WL_CONNECTED;
-      drawWifiConnectScreen(now, elapsed, connected);
+      drawWifiConnectScreen(now, connected);
       present(1.0f);
       if ((connected || !savedSsid.length()) && elapsed >= BOOT_WIFI_MIN_MS) {
         gotoSplash(now);
