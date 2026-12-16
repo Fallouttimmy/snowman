@@ -36,10 +36,12 @@
 #include <Fonts/FreeSans9pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <math.h>
+#include <cstdio>
+#include <cstring>
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.5";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.7";
 
 // 0 = OFF: at boot the sketch connects to Wi-Fi and checks your repo but never installs by itself.
 //          (If an update is found you can hold BOOT on the "Update available" screen to install it.)
@@ -1075,6 +1077,7 @@ static void wifiMaintain(uint32_t now) {
 static volatile bool otaFound = false;
 static volatile bool otaBusy = false;
 static volatile uint32_t otaBackoffUntil = 0;
+static char triedVer[28] = {0};
 
 static String rawBase() {
   String u = GITHUB_REPO_URL; u.trim();
@@ -1082,7 +1085,32 @@ static String rawBase() {
   if (u.endsWith(".git")) u.remove(u.length() - 4);
   int p = u.indexOf("github.com/");
   if (p < 0) return "";
-  return "https://raw.githubusercontent.com/" + u.substring(p + 11) + "/main/";
+  return "https://raw.githubusercontent.com/" + u.substring(p + 11) + "/HEAD/";
+}
+
+static bool versionNewer(const char* remote, const char* local) {
+  int remoteParts[4] = {0, 0, 0, 0};
+  int localParts[4] = {0, 0, 0, 0};
+  int remoteCount = sscanf(remote, "%d.%d.%d.%d",
+                           &remoteParts[0], &remoteParts[1],
+                           &remoteParts[2], &remoteParts[3]);
+  int localCount = sscanf(local, "%d.%d.%d.%d",
+                          &localParts[0], &localParts[1],
+                          &localParts[2], &localParts[3]);
+  if (remoteCount < 1 || localCount < 1) {
+    return strcmp(remote, local) != 0;
+  }
+  for (int i = 0; i < 4; i++) {
+    if (remoteParts[i] != localParts[i]) {
+      return remoteParts[i] > localParts[i];
+    }
+  }
+  return false;
+}
+
+static bool offered(const char* remote) {
+  return versionNewer(remote, CURRENT_FIRMWARE_VERSION) &&
+         strcmp(remote, triedVer) != 0;
 }
 
 static bool requestOtaCheck() {
@@ -1162,7 +1190,7 @@ static void otaTask(void*) {
         Serial.printf("[ota] Wi-Fi connected to %s; checking GitHub\n", WiFi.SSID().c_str());
         char v[28];
         if (fetchRemoteVersion(v, sizeof v)) {
-          if (strcmp(v, CURRENT_FIRMWARE_VERSION) != 0) {
+          if (offered(v)) {
             strncpy(otaVer, v, 27); otaVer[27] = 0;
             otaStatus = OTA_AVAILABLE;
             bootResult = 2;
@@ -1198,13 +1226,13 @@ static void otaTask(void*) {
     otaVer[0] = 0;
     char v[28];
     if (fetchRemoteVersion(v, sizeof v)) {
-      if (strcmp(v, CURRENT_FIRMWARE_VERSION) == 0) {
-        otaFound = false;
-        otaStatus = OTA_CURRENT;
-      } else {
+      if (offered(v)) {
         strncpy(otaVer, v, 27); otaVer[27] = 0;
         otaStatus = OTA_AVAILABLE;
         if (AUTO_UPDATE) otaFound = true;
+      } else {
+        otaFound = false;
+        otaStatus = OTA_CURRENT;
       }
     } else otaStatus = OTA_FAILED;
   }
@@ -1298,6 +1326,7 @@ static bool runUpdate() {
   }
   http.end();
   if (ok) {
+    prefs.putString("tried", String(otaVer));
     drawOtaScreen(1.0f, "Updated", "100%", 5, "rebooting...", C565(120, 255, 170));
     delay(900);
     ESP.restart();
@@ -1496,6 +1525,11 @@ static uint32_t lastFrame = 0;
 
 static void loadCfg() {
   prefs.begin("snowman", false);
+  {
+    String tried = prefs.getString("tried", "");
+    strncpy(triedVer, tried.c_str(), 27);
+    triedVer[27] = 0;
+  }
   cBright = clampi(prefs.getUChar("br", 3), 0, 3);
   cSnow   = clampi(prefs.getUChar("sn", 0), 0, 2);
   cExpr   = clampi(prefs.getUChar("ex", 0), 0, 5);
