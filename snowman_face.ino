@@ -39,7 +39,7 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.11";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.12";
 
 // 0 = OFF: checks for updates but waits for "Install update" in the Version menu.
 // 1 = ON : checks at boot and every 30 s; offers newer versions for 15 s before installing.
@@ -1111,6 +1111,13 @@ static String releaseFirmwareUrl(const char* version) {
   return "https://github.com/" + repo + "/releases/download/v" + version + "/firmware.bin";
 }
 
+static void logSecureClientError(const char* context, WiFiClientSecure& client) {
+  char detail[128] = {0};
+  int error = client.lastError(detail, sizeof detail);
+  Serial.printf("[ota] %s: secure-client error=%d (%s), free heap=%u\n",
+                context, error, detail, (unsigned)ESP.getFreeHeap());
+}
+
 static bool versionNewer(const char* remote, const char* local) {
   int remoteParts[4] = {0, 0, 0, 0};
   int localParts[4] = {0, 0, 0, 0};
@@ -1161,6 +1168,7 @@ static bool fetchRemoteVersion(char* out, size_t n) {
   HTTPClient http;
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
   http.setTimeout(8000);
+  Serial.printf("[ota] Free heap before manifest request: %u\n", (unsigned)ESP.getFreeHeap());
   if (!http.begin(client, url)) {
     Serial.println("[ota] Version request HTTP begin failed");
     return false;
@@ -1178,6 +1186,7 @@ static bool fetchRemoteVersion(char* out, size_t n) {
   } else {
     Serial.printf("[ota] Version request failed: HTTP code=%d (%s)\n",
                   code, http.errorToString(code).c_str());
+    if (code < 0) logSecureClientError("manifest request", client);
   }
   http.end();
   return ok;
@@ -1348,6 +1357,7 @@ static bool runUpdate() {
   bool ok = false;
   drawOtaScreen(0.0f, "Updating firmware", "0%", 5, "Do not power off");
   Serial.printf("[ota] Downloading firmware from %s\n", url.c_str());
+  Serial.printf("[ota] Free heap before firmware request: %u\n", (unsigned)ESP.getFreeHeap());
   if (!http.begin(client, url)) {
     Serial.println("[ota] HTTP begin failed");
   } else {
@@ -1408,6 +1418,7 @@ static bool runUpdate() {
     } else {
       Serial.printf("[ota] Firmware request failed: HTTP code=%d (%s)\n",
                     code, http.errorToString(code).c_str());
+      if (code < 0) logSecureClientError("firmware request", client);
     }
   }
   http.end();
