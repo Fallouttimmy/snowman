@@ -17,7 +17,7 @@
 
    OTA (GitHub)
      Push a higher CURRENT_FIRMWARE_VERSION with the sketch. GitHub Actions compiles it,
-     publishes a versioned release asset, then updates version.txt after the binary is ready.
+     publishes firmware.bin and version.txt as release assets, then updates the root manifest.
   ============================================================================
 */
 
@@ -39,7 +39,7 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.10";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.11";
 
 // 0 = OFF: checks for updates but waits for "Install update" in the Version menu.
 // 1 = ON : checks at boot and every 30 s; offers newer versions for 15 s before installing.
@@ -1100,9 +1100,9 @@ static String githubRepoPath() {
   return u.substring(p + 11);
 }
 
-static String rawBase() {
+static String releaseVersionUrl() {
   String repo = githubRepoPath();
-  return repo.length() ? "https://raw.githubusercontent.com/" + repo + "/main/" : "";
+  return repo.length() ? "https://github.com/" + repo + "/releases/latest/download/version.txt" : "";
 }
 
 static String releaseFirmwareUrl(const char* version) {
@@ -1150,13 +1150,12 @@ static bool requestOtaCheck() {
 }
 
 static bool fetchRemoteVersion(char* out, size_t n) {
-  String base = rawBase();
-  if (!base.length()) {
+  String url = releaseVersionUrl();
+  if (!url.length()) {
     Serial.println("[ota] Invalid repository URL");
     return false;
   }
-  String url = base + "version.txt?t=" + String(millis());
-  Serial.printf("[ota] Checking version at %s, Wi-Fi=%d, IP=%s\n",
+  Serial.printf("[ota] Checking release manifest at %s, Wi-Fi=%d, IP=%s\n",
                 url.c_str(), (int)WiFi.status(), WiFi.localIP().toString().c_str());
   WiFiClientSecure client; client.setInsecure();
   HTTPClient http;
@@ -1236,7 +1235,7 @@ static void otaTask(void*) {
       if (WiFi.status() != WL_CONNECTED) { otaStatus = OTA_OFFLINE; continue; }
     }
     last = now;
-    if (!rawBase().length()) { otaStatus = OTA_FAILED; continue; }
+    if (!releaseVersionUrl().length()) { otaStatus = OTA_FAILED; continue; }
     otaStatus = OTA_CHECKING;
     otaVer[0] = 0;
     char v[28];

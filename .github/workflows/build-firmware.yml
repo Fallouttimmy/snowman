@@ -77,7 +77,8 @@ jobs:
               --title "Snowman $tag" \
               --notes "Automated ESP32-C3 firmware build."
           fi
-          gh release upload "$tag" build/output/firmware.bin \
+          printf '%s\n' "$FIRMWARE_VERSION" > build/output/version.txt
+          gh release upload "$tag" build/output/firmware.bin build/output/version.txt \
             --repo "$GITHUB_REPOSITORY" --clobber
 
           cp build/output/firmware.bin firmware.bin
