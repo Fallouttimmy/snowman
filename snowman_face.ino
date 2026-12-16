@@ -1,5 +1,6 @@
 /*
   ============================================================================
+   !! Keep exactly ONE .ino file in this sketch folder; Arduino joins them all.
    SNOWMAN FACE  -  ESP32-C3 SuperMini + 1.28" round GC9A01 (240x240)
    made by timmethy
   ============================================================================
@@ -15,11 +16,8 @@
      Settings       : tap = scroll down (wraps) / hold ~0.48 s = open or select
 
    OTA (GitHub)
-     Put two files in the root of your repo:
-        version.txt   -> just the version text, e.g.  1.0.1
-        firmware.bin  -> Sketch > Export Compiled Binary (the plain .ino.bin, NOT the merged/bootloader one)
-     Raise the number in version.txt whenever you push a new firmware.bin.
-     (raw.githubusercontent.com caches for a few minutes; a cache-buster is already added.)
+     Push a higher CURRENT_FIRMWARE_VERSION with the sketch. GitHub Actions compiles it,
+     publishes a versioned release asset, then updates version.txt after the binary is ready.
   ============================================================================
 */
 
@@ -41,11 +39,10 @@
 
 // ============================== USER CONFIG ================================
 String GITHUB_REPO_URL = "https://github.com/Fallouttimmy/snowman";
-const char* CURRENT_FIRMWARE_VERSION = "1.0.7";
+const char* CURRENT_FIRMWARE_VERSION = "1.0.8";
 
-// 0 = OFF: at boot the sketch connects to Wi-Fi and checks your repo but never installs by itself.
-//          (If an update is found you can hold BOOT on the "Update available" screen to install it.)
-// 1 = ON : installs automatically when version.txt differs (at boot and every 30 s while running).
+// 0 = OFF: checks for updates but waits for "Install update" in the Version menu.
+// 1 = ON : checks at boot and every 30 s, then installs newer versions automatically.
 const int AUTO_UPDATE = 1;
 // ===========================================================================
 
@@ -62,8 +59,7 @@ static const uint32_t HOLD_MS         = 480;
 static const uint32_t SPLASH_MS       = 5200;
 static const uint32_t MOOD_PERIOD_MS  = 18000;
 static const uint32_t BOOT_WIFI_TIMEOUT_MS = 20000;  // show the Wi-Fi animation for up to 20 seconds
-static const uint32_t BOOT_CHECK_MIN_MS = 1400;      // keep the cog visible long enough to read
-static const uint32_t BOOT_CHECK_MAX_MS = 14000;     // give up if the GitHub request stalls
+static const uint32_t BOOT_WIFI_MIN_MS = 1200;
 
 // ---- eye / motion tuning ----
 static const int   EYE_R      = 16;      // eye radius in pixels (was 11)
@@ -692,6 +688,8 @@ static float cardT = 1.0f; static int cardDir = 0;
 enum OtaStatus : uint8_t { OTA_IDLE, OTA_CHECKING, OTA_CURRENT, OTA_AVAILABLE, OTA_OFFLINE, OTA_FAILED, OTA_INSTALLING };
 static volatile OtaStatus otaStatus = OTA_IDLE;
 static volatile bool otaCheckRequested = false;
+static volatile bool otaFound = false;
+static volatile uint32_t otaBackoffUntil = 0;
 static char otaVer[28] = {0};
 
 static bool requestOtaCheck();
@@ -730,7 +728,7 @@ static void buildMenu(int level, int cat) {
   } else {
     snprintf(buf, sizeof buf, "Firmware v%s", CURRENT_FIRMWARE_VERSION);
     addItem(buf, K_INFO);
-    addItem("Check for update", K_CHECK);
+    addItem(otaStatus == OTA_AVAILABLE ? "Install update" : "Check for update", K_CHECK);
     snprintf(buf, sizeof buf, "Status: %s", otaStatusLabel());
     addItem(buf, K_INFO);
     addItem("Exit", K_EXIT);
@@ -757,7 +755,7 @@ static void forgetWifi() {
   WiFi.disconnect(false);
 }
 
-enum State { S_BOOT, S_WIFI_FAIL, S_OTA_CHECK, S_BOOT_RES, S_SPLASH, S_FACE_IN, S_SNOW, S_TO_MENU, S_MENU, S_TO_SNOW, S_OTA_COUNT, S_OTA_FAIL };
+enum State { S_BOOT, S_WIFI_FAIL, S_SPLASH, S_FACE_IN, S_SNOW, S_TO_MENU, S_MENU, S_TO_SNOW, S_OTA_COUNT, S_OTA_FAIL };
 static State state = S_BOOT;
 static uint32_t stStart = 0;
 
@@ -778,14 +776,26 @@ static void menuSelect() {
     if (k == K_EXIT)        { buildMenu(0, 0); cardDir = -1; }
     else if (k == K_FORGET) { forgetWifi(); buildMenu(1, 6); cardDir = 1; }
     else if (k == K_OPT && menuCat < 6) { applySetting(menuCat, idx); buildMenu(0, 0); cardDir = -1; }
-    else if (k == K_CHECK) { requestOtaCheck(); menuTarget = 2; menuVel += 2.5f; }
+    else if (k == K_CHECK) {
+      if (otaStatus == OTA_AVAILABLE && otaVer[0]) {
+        otaFound = true;
+        state = S_OTA_COUNT;
+        stStart = millis();
+      } else {
+        requestOtaCheck();
+        menuTarget = 2;
+        menuVel += 2.5f;
+      }
+    }
     else menuVel += 2.5f;                                           // info rows: small nudge
   }
 }
 
 static void renderMenu(uint32_t now, float dt) {
-  if (menuLevel && menuCat == 7 && menuCount > 2)
+  if (menuLevel && menuCat == 7 && menuCount > 2) {
+    strncpy(menuLabel[1], otaStatus == OTA_AVAILABLE ? "Install update" : "Check for update", 25);
     snprintf(menuLabel[2], sizeof menuLabel[2], "Status: %s", otaStatusLabel());
+  }
 
   // spring-damper scroll physics (sub-stepped)
   float rem = dt;
@@ -1074,18 +1084,27 @@ static void wifiMaintain(uint32_t now) {
 }
 
 // ================================ OTA ========================================
-static volatile bool otaFound = false;
 static volatile bool otaBusy = false;
-static volatile uint32_t otaBackoffUntil = 0;
 static char triedVer[28] = {0};
 
-static String rawBase() {
+static String githubRepoPath() {
   String u = GITHUB_REPO_URL; u.trim();
   while (u.endsWith("/")) u.remove(u.length() - 1);
   if (u.endsWith(".git")) u.remove(u.length() - 4);
   int p = u.indexOf("github.com/");
   if (p < 0) return "";
-  return "https://raw.githubusercontent.com/" + u.substring(p + 11) + "/HEAD/";
+  return u.substring(p + 11);
+}
+
+static String rawBase() {
+  String repo = githubRepoPath();
+  return repo.length() ? "https://raw.githubusercontent.com/" + repo + "/main/" : "";
+}
+
+static String releaseFirmwareUrl(const char* version) {
+  String repo = githubRepoPath();
+  if (!repo.length()) return "";
+  return "https://github.com/" + repo + "/releases/download/v" + version + "/firmware.bin";
 }
 
 static bool versionNewer(const char* remote, const char* local) {
@@ -1161,52 +1180,32 @@ static bool fetchRemoteVersion(char* out, size_t n) {
   return ok;
 }
 
-static volatile int bootWifiResult = 0;  // 0 connecting, 1 connected, 2 timed out
-static volatile int bootResult = 0;     // 0 pending, 1 up to date, 2 update available, 3 failed
-
 static void otaTask(void*) {
-  // ---- connect to Wi-Fi before attempting the GitHub version check
-  {
-    uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t0 < BOOT_WIFI_TIMEOUT_MS) {
-      vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    if (WiFi.status() != WL_CONNECTED) {
-      Serial.printf("[ota] Wi-Fi connection timed out after %u ms (status=%d)\n",
-                    BOOT_WIFI_TIMEOUT_MS, (int)WiFi.status());
-      bootWifiResult = 2;
-      bootResult = 3;
-      otaStatus = OTA_OFFLINE;
-    }
-    else {
-      bootWifiResult = 1;
-      bool placeholder = GITHUB_REPO_URL.indexOf("YOUR_USERNAME") >= 0;
-      if (placeholder) {
-        Serial.println("[ota] Boot check skipped: repository URL is a placeholder");
-        bootResult = 3;
-        otaStatus = OTA_FAILED;
-      } else {
-        otaStatus = OTA_CHECKING;
-        Serial.printf("[ota] Wi-Fi connected to %s; checking GitHub\n", WiFi.SSID().c_str());
-        char v[28];
-        if (fetchRemoteVersion(v, sizeof v)) {
-          if (offered(v)) {
-            strncpy(otaVer, v, 27); otaVer[27] = 0;
-            otaStatus = OTA_AVAILABLE;
-            bootResult = 2;
-          } else {
-            otaStatus = OTA_CURRENT;
-            bootResult = 1;
-          }
-        } else {
-          Serial.println("[ota] Boot update check failed after Wi-Fi connected");
-          otaStatus = OTA_FAILED;
-          bootResult = 3;
-        }
-      }
-    }
+  uint32_t wifiStart = millis();
+  while (savedSsid.length() && WiFi.status() != WL_CONNECTED &&
+         millis() - wifiStart < BOOT_WIFI_TIMEOUT_MS) {
+    vTaskDelay(pdMS_TO_TICKS(100));
   }
-  // ---- periodic and requested checks
+
+  if (WiFi.status() == WL_CONNECTED) {
+    otaStatus = OTA_CHECKING;
+    Serial.printf("[ota] Wi-Fi connected to %s; checking GitHub\n", WiFi.SSID().c_str());
+    char v[28];
+    if (fetchRemoteVersion(v, sizeof v)) {
+      if (offered(v)) {
+        strncpy(otaVer, v, 27); otaVer[27] = 0;
+        otaStatus = OTA_AVAILABLE;
+        if (AUTO_UPDATE) otaFound = true;
+      } else {
+        otaStatus = OTA_CURRENT;
+      }
+    } else {
+      otaStatus = OTA_FAILED;
+    }
+  } else {
+    otaStatus = OTA_OFFLINE;
+  }
+
   uint32_t last = millis();
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -1221,7 +1220,7 @@ static void otaTask(void*) {
       if (WiFi.status() != WL_CONNECTED) { otaStatus = OTA_OFFLINE; continue; }
     }
     last = now;
-    if (GITHUB_REPO_URL.indexOf("YOUR_USERNAME") >= 0) { otaStatus = OTA_FAILED; continue; }
+    if (!rawBase().length()) { otaStatus = OTA_FAILED; continue; }
     otaStatus = OTA_CHECKING;
     otaVer[0] = 0;
     char v[28];
@@ -1253,8 +1252,12 @@ static void drawOtaScreen(float frac, const char* top, const char* big, int bigS
 static bool runUpdate() {
   otaBusy = true;
   otaStatus = OTA_INSTALLING;
-  String base = rawBase();
-  String url = base + "firmware.bin?t=" + String(millis());
+  String url = releaseFirmwareUrl(otaVer);
+  if (!url.length()) {
+    Serial.println("[ota] Invalid repository URL");
+    otaBusy = false;
+    return false;
+  }
   WiFiClientSecure client; client.setInsecure();
   HTTPClient http;
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
@@ -1335,45 +1338,7 @@ static bool runUpdate() {
   return ok;
 }
 
-// ============================ BOOT / UPDATE ANIMATION =======================
 static inline uint16_t sc565(int r, int g, int b, float f) { return C565((int)(r * f), (int)(g * f), (int)(b * f)); }
-
-static void drawTrack(int cx, int cy, int r, uint16_t col) {
-  for (int i = 0; i < 720; i++) {
-    int a = (i * 1024) / 720;
-    canvas.drawPixel(cx + ((icos(a) * r) >> 8), cy + ((isin(a) * r) >> 8), col);
-  }
-}
-static void drawComet(int cx, int cy, int r, int head, int dir, int len, int step, int th, int R, int G, int B, float amt) {
-  for (int i = len - 1; i >= 0; i--) {
-    float fr = 1.0f - (float)i / len;
-    int a = head - dir * i * step;
-    int x = cx + ((icos(a) * r) >> 8), y = cy + ((isin(a) * r) >> 8);
-    int rad = (int)(th * 0.5f * (0.35f + 0.65f * fr) + 0.5f); if (rad < 1) rad = 1;
-    canvas.fillCircle(x, y, rad, sc565(R, G, B, fr * fr * amt));
-  }
-}
-
-// "Checking for update" spinner. amt = 0..1 brightness (used to dissolve it into the result icon)
-static void drawChecking(uint32_t now, float amt) {
-  float t = now * 0.001f;
-  memset(FB, 0, (size_t)SCR_W * SCR_H * 2);
-  if (amt <= 0.0f) return;
-  blendBlob(120, 120, 108, C565(16, 70, 90), (int)(70 * amt));
-  drawTrack(120, 120, 100, sc565(30, 70, 80, amt));
-  drawTrack(120, 120, 84,  sc565(30, 70, 80, amt));
-  drawTrack(120, 120, 68,  sc565(30, 70, 80, amt));
-  drawComet(120, 120, 100, (int)(t * 640.0f), +1, 44, 6, 8, 110, 235, 255, amt);
-  drawComet(120, 120, 84,  (int)(t * 430.0f), -1, 40, 7, 7, 255, 150, 70, amt);
-  drawComet(120, 120, 68,  (int)(t * 930.0f), +1, 36, 7, 6, 235, 252, 255, amt);
-  canvas.setFont(&FreeSansBold12pt7b); textCenter("Checking", 120, 118, sc565(235, 252, 255, amt));
-  canvas.setFont(&FreeSans9pt7b);      textCenter("for update", 120, 141, sc565(140, 200, 215, amt));
-  for (int i = 0; i < 3; i++) {
-    float ph = sinf(t * 6.0f - i * 0.9f);
-    int rr = 2 + (int)((ph + 1.0f) * 1.2f);
-    canvas.fillCircle(105 + i * 15, 161, rr, sc565(110, 235, 255, amt * (0.5f + 0.25f * (ph + 1.0f))));
-  }
-}
 
 static void drawWifiArc(int cx, int cy, int r, uint16_t col) {
   float prev = 225.0f * 0.017453293f;
@@ -1388,136 +1353,71 @@ static void drawWifiArc(int cx, int cy, int r, uint16_t col) {
   }
 }
 
-static void drawWifiConnectScreen(uint32_t now, uint32_t elapsed) {
-  canvas.fillScreen(0xFFFF);
-  const int cx = 120, cy = 140;
-  uint16_t idle = C565(220, 230, 234);
-  uint16_t active = C565(35, 155, 190);
+static void drawWifiConnectScreen(uint32_t now, uint32_t elapsed, bool connected) {
+  const uint16_t bg = C565(248, 251, 252);
+  const uint16_t ink = C565(30, 48, 58);
+  const uint16_t active = C565(35, 155, 190);
+  canvas.fillScreen(bg);
+
+  const int cx = 120, cy = 105;
   const int radii[] = {22, 36, 50};
-  for (int i = 0; i < 3; i++) drawWifiArc(cx, cy, radii[i], idle);
-  int lit = (int)((now / 320) % 4);
-  for (int i = 0; i < lit && i < 3; i++) drawWifiArc(cx, cy, radii[i], active);
-  float pulse = 0.65f + 0.35f * sinf(now * 0.006f);
-  canvas.fillCircle(cx, cy + 10, 6, sc565(35, 155, 190, pulse));
+  const float t = now * 0.001f;
+  const float pulse = 0.5f + 0.5f * sinf(t * 2.4f);
+  const uint16_t idle = C565(218, 228, 232);
+
+  for (int i = 0; i < 3; i++) {
+    int r = radii[i];
+    drawWifiArc(cx, cy, r, idle);
+    float phase = fmodf(t * 0.65f + i * 0.29f, 1.0f);
+    float a = (230.0f + phase * 85.0f) * 0.017453293f;
+    int dx = cx + (int)(cosf(a) * r);
+    int dy = cy + (int)(sinf(a) * r);
+    canvas.fillCircle(dx, dy, 2, active);
+  }
+
+  int waveR = 10 + (int)(pulse * 13.0f);
+  canvas.drawCircle(cx, cy + 12, waveR, sc565(35, 155, 190, 0.16f + 0.28f * (1.0f - pulse)));
+  canvas.fillCircle(cx, cy + 12, 5 + (int)(pulse * 2.0f), active);
 
   canvas.setFont(&FreeSansBold12pt7b);
-  textCenter("Connecting", 120, 183, C565(30, 48, 58));
+  bool setupOnly = !savedSsid.length();
+  textCenter(connected ? "Wi-Fi connected" : (setupOnly ? "Setup hotspot ready" : "Connecting to Wi-Fi"),
+             120, 176, ink);
   canvas.setFont(&FreeSans9pt7b);
-  textCenter("to Wi-Fi / internet", 120, 204, C565(95, 116, 126));
+  if (connected) {
+    textCenter("Checking for updates in background", 120, 198, C565(95, 116, 126));
+  } else if (!setupOnly) {
+    char ssid[25];
+    snprintf(ssid, sizeof ssid, "Network: %.18s", savedSsid.c_str());
+    textCenter(ssid, 120, 198, C565(95, 116, 126));
+  } else {
+    textCenter("Connect to snowman setup to add Wi-Fi", 120, 198, C565(95, 116, 126));
+  }
 
-  canvas.drawRoundRect(42, 218, 156, 8, 4, C565(210, 221, 226));
-  float progress = (float)elapsed / (float)BOOT_WIFI_TIMEOUT_MS;
-  if (progress > 1.0f) progress = 1.0f;
+  canvas.drawRoundRect(42, 218, 156, 8, 4, idle);
+  float progress = connected ? 1.0f : (float)elapsed / (float)BOOT_WIFI_TIMEOUT_MS;
+  progress = easeOut(clampf(progress, 0.0f, 1.0f));
   int width = (int)(152.0f * progress);
   if (width > 0) canvas.fillRoundRect(44, 220, width, 4, 2, active);
 }
 
-static void drawWifiFailScreen() {
-  canvas.fillScreen(0xFFFF);
-  const int cx = 120, cy = 130;
-  uint16_t pale = C565(220, 230, 234);
+static void drawWifiFailScreen(uint32_t now) {
+  canvas.fillScreen(C565(248, 251, 252));
+  const int cx = 120, cy = 105;
+  uint16_t pale = C565(218, 228, 232);
   uint16_t red = C565(220, 75, 70);
   drawWifiArc(cx, cy, 22, pale);
   drawWifiArc(cx, cy, 36, pale);
   drawWifiArc(cx, cy, 50, pale);
   canvas.fillCircle(cx, cy + 10, 6, pale);
-  canvas.drawLine(87, 94, 153, 160, red);
-  canvas.drawLine(153, 94, 87, 160, red);
+  float pulse = 0.7f + 0.3f * sinf(now * 0.004f);
+  uint16_t mark = sc565(220, 75, 70, pulse);
+  canvas.drawLine(94, 80, 146, 132, mark);
+  canvas.drawLine(146, 80, 94, 132, mark);
   canvas.setFont(&FreeSansBold12pt7b);
-  textCenter("Wi-Fi unavailable", 120, 188, red);
+  textCenter("Wi-Fi not connected", 120, 176, red);
   canvas.setFont(&FreeSans9pt7b);
-  textCenter("Check network settings", 120, 209, C565(95, 116, 126));
-}
-
-static void drawCog(int cx, int cy, float rotation, uint16_t col) {
-  int px[32], py[32];
-  for (int i = 0; i < 32; i++) {
-    int phase = i % 4;
-    int r = (phase == 1 || phase == 2) ? 42 : 33;
-    float a = rotation + i * (6.283185307f / 32.0f);
-    px[i] = cx + (int)(cosf(a) * r);
-    py[i] = cy + (int)(sinf(a) * r);
-  }
-  for (int i = 0; i < 32; i++) {
-    int j = (i + 1) % 32;
-    canvas.fillTriangle(cx, cy, px[i], py[i], px[j], py[j], col);
-  }
-  canvas.fillCircle(cx, cy, 13, 0xFFFF);
-  canvas.drawCircle(cx, cy, 13, C565(35, 155, 190));
-  canvas.fillCircle(cx, cy, 4, C565(35, 155, 190));
-}
-
-static void drawUpdateCheckScreen(uint32_t now) {
-  canvas.fillScreen(0xFFFF);
-  float rotation = now * 0.0025f;
-  drawCog(120, 112, rotation, C565(35, 155, 190));
-  canvas.setFont(&FreeSansBold12pt7b);
-  textCenter("Checking for updates", 120, 181, C565(30, 48, 58));
-  canvas.setFont(&FreeSans9pt7b);
-  textCenter("Connecting to GitHub", 120, 203, C565(95, 116, 126));
-  int dots = (now / 350) % 4;
-  for (int i = 0; i < dots; i++) canvas.fillCircle(105 + i * 10, 218, 2, C565(35, 155, 190));
-}
-
-// soft white that dissolves away (radial, slightly blue at the rim)
-static void overlayWhite(int a) {
-  if (a <= 0) return;
-  if (a > 255) a = 255;
-  for (int y = 0; y < SCR_H; y++) {
-    int dy = y - 120; int dy2 = dy * dy;
-    uint16_t* row = FB + y * SCR_W;
-    for (int x = 0; x < SCR_W; x++) {
-      int dx = x - 120; int d = (dx * dx + dy2) >> 7;
-      row[x] = blend565(row[x], SNOW_LUT[d > 255 ? 255 : d], (uint8_t)a);
-    }
-  }
-}
-
-static void thickLine(int x0, int y0, int x1, int y1, float p, int th, uint16_t col) {
-  if (p <= 0.0f) return;
-  const int n = 28; int m = (int)(clampf(p, 0, 1) * n + 0.5f);
-  for (int i = 0; i <= m; i++) canvas.fillCircle(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n, th / 2, col);
-}
-
-// res: 1 = up to date (green check), 2 = update available (amber arrow), 3 = failed (red X)
-static void drawBootResult(uint32_t now, float rt, int res) {
-  float amt = 1.0f - rt / 0.35f; if (amt < 0) amt = 0;
-  drawChecking(now, amt);                                           // spinner dissolves...
-  int R = 255, G = 84, B = 72;
-  if (res == 1) { R = 96; G = 235; B = 150; } else if (res == 2) { R = 255; G = 186; B = 72; }
-  uint16_t col = C565(R, G, B);
-  float p1 = easeOut((rt - 0.10f) / 0.70f);
-  float p2 = easeOut((rt - 0.45f) / 0.55f);
-  float p3 = easeOut((rt - 0.80f) / 0.45f);
-  drawRing(120, 120, 100, 8, p1, col);                              // ...as the result ring draws in
-  if (res == 3) {
-    thickLine(101, 80, 139, 118, p2, 8, col);
-    thickLine(139, 80, 101, 118, p3, 8, col);
-  } else if (res == 1) {
-    thickLine(99, 100, 115, 116, p2, 8, col);
-    thickLine(115, 116, 142, 82, p3, 8, col);
-  } else {
-    thickLine(120, 76, 120, 116, p2, 8, col);
-    thickLine(100, 98, 120, 118, p3, 8, col);
-    thickLine(140, 98, 120, 118, p3, 8, col);
-  }
-  float ta = easeOut((rt - 0.90f) / 0.50f);
-  if (ta > 0.01f) {
-    canvas.setFont(&FreeSans9pt7b);
-    uint16_t w1 = sc565(245, 250, 252, ta), w2 = sc565(R, G, B, ta * 0.9f);
-    if (res == 3) {
-      textCenter("Could not get", 120, 158, w1);
-      textCenter("latest update", 120, 180, w2);
-    } else if (res == 1) {
-      canvas.setFont(&FreeSansBold12pt7b); textCenter("Up to date", 120, 166, w1);
-      canvas.setFont(&FreeSans9pt7b);      char v[24]; snprintf(v, sizeof v, "v%s", CURRENT_FIRMWARE_VERSION); textCenter(v, 120, 190, w2);
-    } else {
-      char v[56]; snprintf(v, sizeof v, "%s > %s", CURRENT_FIRMWARE_VERSION, otaVer);
-      textCenter("Update available", 120, 150, w1);
-      textCenter(v, 120, 172, w2);
-      textCenterDefault("hold BOOT to install", 120, 186, 1, sc565(150, 175, 185, ta));
-    }
-  }
+  textCenter("Setup hotspot stays available", 120, 198, C565(95, 116, 126));
 }
 
 // ================================ MAIN =======================================
@@ -1576,7 +1476,6 @@ void setup() {
   state = S_BOOT; stStart = millis(); lastFrame = millis();
 }
 
-static int bootRes = 0;
 static bool bootFlow = true;                 // true until the face has appeared once
 
 static void gotoSplash(uint32_t now) { state = S_SPLASH; stStart = now; }
@@ -1597,48 +1496,23 @@ void loop() {
   pollButton(now, tap, hold);
 
   switch (state) {
-    case S_BOOT: {                                   // connect to Wi-Fi before checking GitHub
+    case S_BOOT: {
       uint32_t elapsed = now - stStart;
-      drawWifiConnectScreen(now, elapsed);
+      bool connected = WiFi.status() == WL_CONNECTED;
+      drawWifiConnectScreen(now, elapsed, connected);
       present(1.0f);
-      if (bootWifiResult == 1 || WiFi.status() == WL_CONNECTED) {
-        bootWifiResult = 1;
-        state = S_OTA_CHECK;
-        stStart = now;
-      } else if (bootWifiResult == 2 || elapsed >= BOOT_WIFI_TIMEOUT_MS) {
-        bootWifiResult = 2;
-        bootRes = 3;
+      if ((connected || !savedSsid.length()) && elapsed >= BOOT_WIFI_MIN_MS) {
+        gotoSplash(now);
+      } else if (elapsed >= BOOT_WIFI_TIMEOUT_MS) {
         state = S_WIFI_FAIL;
         stStart = now;
       }
       break;
     }
     case S_WIFI_FAIL: {
-      drawWifiFailScreen();
+      drawWifiFailScreen(now);
       present(1.0f);
-      if (now - stStart >= 3000) gotoSplash(now);
-      break;
-    }
-    case S_OTA_CHECK: {
-      uint32_t elapsed = now - stStart;
-      drawUpdateCheckScreen(now);
-      present(1.0f);
-      bool done = (elapsed >= BOOT_CHECK_MIN_MS && bootResult != 0) || elapsed >= BOOT_CHECK_MAX_MS;
-      if (done) {
-        bootRes = bootResult ? bootResult : 3;
-        if (AUTO_UPDATE && bootRes == 2) { otaFound = true; state = S_OTA_COUNT; stStart = now; }
-        else { state = S_BOOT_RES; stStart = now; }
-      }
-      break;
-    }
-    case S_BOOT_RES: {                               // red X / green check / amber arrow, then fade out
-      float rt = (now - stStart) * 0.001f;
-      float dur = (bootRes == 2) ? 5.6f : 3.1f;
-      if (bootRes == 2 && hold) { otaFound = true; state = S_OTA_COUNT; stStart = now; break; }
-      drawBootResult(now, rt, bootRes);
-      float fade = rt > dur - 0.5f ? 1.0f - (rt - (dur - 0.5f)) / 0.5f : 1.0f;
-      present(clampf(fade, 0.0f, 1.0f));
-      if (rt >= dur) gotoSplash(now);
+      if (now - stStart >= 2500) gotoSplash(now);
       break;
     }
     case S_SPLASH: {                                 // "made by timmethy"

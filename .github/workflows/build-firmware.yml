@@ -5,12 +5,15 @@ on:
     branches: [main]
     paths:
       - snowman_face.ino
-      - version.txt
       - .github/workflows/build-firmware.yml
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: snowman-firmware
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -33,13 +36,23 @@ jobs:
           arduino-cli lib update-index
           arduino-cli lib install "Adafruit GFX Library" "Adafruit GC9A01A"
 
-      - name: Check firmware version
+      - name: Validate firmware version
+        id: version
         run: |
           source_version="$(sed -nE 's/^const char\* CURRENT_FIRMWARE_VERSION = "([^"]+)";$/\1/p' snowman_face.ino)"
-          manifest_version="$(tr -d '\r\n' < version.txt)"
           test -n "$source_version"
-          test "$source_version" = "$manifest_version"
-          printf '%s\n' "$manifest_version" | grep -Eq '^([0-9]+)(\.[0-9]+){0,3}$'
+          printf '%s\n' "$source_version" | grep -Eq '^([0-9]+)(\.[0-9]+){0,3}$'
+          published_version="$(tr -d '\r\n' < version.txt)"
+          python3 - "$source_version" "$published_version" <<'PY'
+          import sys
+
+          def parts(version):
+              return tuple(int(part) for part in version.split(".")) + (0,) * (4 - len(version.split(".")))
+
+          if parts(sys.argv[1]) <= parts(sys.argv[2]):
+              raise SystemExit("CURRENT_FIRMWARE_VERSION must be newer than published version.txt")
+          PY
+          echo "value=$source_version" >> "$GITHUB_OUTPUT"
 
       - name: Compile OTA binary
         run: |
@@ -49,14 +62,30 @@ jobs:
             --fqbn esp32:esp32:esp32c3:PartitionScheme=min_spiffs \
             --output-dir build/output \
             build/snowman_face
-          cp build/output/snowman_face.ino.bin firmware.bin
+          cp build/output/snowman_face.ino.bin build/output/firmware.bin
 
-      - name: Publish OTA binary
+      - name: Publish firmware release and version manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIRMWARE_VERSION: ${{ steps.version.outputs.value }}
         run: |
+          tag="v${FIRMWARE_VERSION}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Snowman $tag" \
+              --notes "Automated ESP32-C3 firmware build."
+          fi
+          gh release upload "$tag" build/output/firmware.bin \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+          cp build/output/firmware.bin firmware.bin
+          printf '%s\n' "$FIRMWARE_VERSION" > version.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add firmware.bin
+          git add firmware.bin version.txt
           if ! git diff --cached --quiet; then
-            git commit -m "Build OTA firmware v$(cat version.txt)"
+            git commit -m "Publish OTA firmware $tag"
             git push
           fi
